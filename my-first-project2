@@ -1,0 +1,170 @@
+require('dotenv').config();
+const express = require('express');
+const session = require('express-session');
+const pgSession = require('connect-pg-simple')(session);
+const { Pool } = require('pg');
+const argon2 = require('argon2');
+const helmet = require('helmet');
+const { body, validationResult } = require('express-validator');
+const speakeasy = require('speakeasy');
+const qrcode = require('qrcode');
+
+const app = express();
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+
+// --- Security Middleware ---
+app.use(helmet()); // Sets secure HTTP headers (XSS, Clickjacking protection)
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+
+// --- Secure Session Management ---
+app.use(session({
+    store: new pgSession({ pool, tableName: 'session' }),
+    secret: process.env.SESSION_SECRET,
+    resave: false,
+    saveUninitialized: false,
+    name: '__Host-SessionId', // Prevents session fixation and limits cookie scope
+    cookie: {
+        httpOnly: true, // Prevents XSS from reading the cookie
+        secure: process.env.NODE_ENV === 'production', // Forces HTTPS
+        sameSite: 'strict', // Mitigates CSRF attacks
+        maxAge: 1000 * 60 * 60 * 2 // 2 hours expiration
+    }
+}));
+
+// --- Input Validation Rules ---
+const registerValidation = [
+    body('email').isEmail().normalizeEmail().withMessage('Invalid email format'),
+    body('password')
+        .isLength({ min: 12 }).withMessage('Password must be at least 12 characters long')
+        .matches(/\d/).withMessage('Password must contain a number')
+        .matches(/[A-Z]/).withMessage('Password must contain an uppercase letter')
+];
+
+const loginValidation = [
+    body('email').isEmail().normalizeEmail(),
+    body('password').notEmpty()
+];
+
+// --- Auth Middleware ---
+const isAuthenticated = (req, res, next) => {
+    if (req.session.userId && req.session.twoFactorAuthenticated) {
+        return next();
+    }
+    res.status(401).json({ error: "Unauthorized access" });
+};
+
+// --- Routes ---
+
+// 1. User Registration
+app.post('/api/auth/register', registerValidation, async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+
+    const { email, password } = req.body;
+
+    try {
+        // Argon2id hashing (automatically handles salting and pepper if configured)
+        const hashedPassword = await argon2.hash(password, { type: argon2.argon2id });
+
+        // Parameterized query completely neutralizes SQL Injection
+        const query = 'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id';
+        const result = await pool.query(query, [email, hashedPassword]);
+
+        res.status(201).json({ message: "User registered successfully", userId: result.rows[0].id });
+    } catch (err) {
+        if (err.code === '23505') return res.status(400).json({ error: "Email already exists" });
+        res.status(500).json({ error: "Internal server error" });
+    }
+});
+
+// 2. User Login
+app.post('/api/auth/login', loginValidation, async (req, res) => {
+    const { email, password } = req.body;
+
+    try {
+        const query = 'SELECT * FROM users WHERE email = $1';
+        const result = await pool.query(query, [email]);
+        
+        if (result.rows.length === 0) {
+            return res.status(401).json({ error: "Invalid email or password" }); // Generic error message
+        }
+
+        const user = result.rows[0];
+        const validPassword = await argon2.verify(user.password_hash, password);
+
+        if (!validPassword) {
+            return res.status(401).json({ error: "Invalid email or password" });
+        }
+
+        // Set partial session status
+        req.session.userId = user.id;
+
+        if (user.two_factor_enabled) {
+            req.session.twoFactorAuthenticated = false; 
+            return res.status(200).json({ requires2FA: true, message: "2FA token required" });
+        }
+
+        // No 2FA required, authorize fully
+        req.session.twoFactorAuthenticated = true;
+        res.status(200).json({ message: "Login successful" });
+    } catch (err) {
+        res.status(500).json({ error: "Internal server error" });
+    }
+});
+
+// 3. Setup 2FA (Generates QR Code)
+app.post('/api/auth/2fa/setup', async (req, res) => {
+    if (!req.session.userId) return res.status(401).json({ error: "Log in first" });
+
+    const secret = speakeasy.generateSecret({ name: `SecureWebApp (${req.session.userId})` });
+    
+    // Save secret temporarily to database (unverified state)
+    await pool.query('UPDATE users SET two_factor_secret = $1 WHERE id = $2', [secret.base32, req.session.userId]);
+
+    qrcode.toDataURL(secret.otpauth_url, (err, dataUrl) => {
+        if (err) return res.status(500).json({ error: "Error generating QR code" });
+        res.status(200).json({ qrCode: dataUrl, secret: secret.base32 });
+    });
+});
+
+// 4. Verify & Enable 2FA
+app.post('/api/auth/2fa/verify', async (req, res) => {
+    if (!req.session.userId) return res.status(401).json({ error: "Unauthorized" });
+    const { token } = req.body;
+
+    const result = await pool.query('SELECT two_factor_secret FROM users WHERE id = $1', [req.session.userId]);
+    const secret = result.rows[0].two_factor_secret;
+
+    const verified = speakeasy.totp.verify({
+        secret: secret,
+        encoding: 'base32',
+        token: token,
+        window: 1 // Allows a 30-second clock-drift window
+    });
+
+    if (verified) {
+        await pool.query('UPDATE users SET two_factor_enabled = true WHERE id = $1', [req.session.userId]);
+        req.session.twoFactorAuthenticated = true; // Fully authorize session
+        res.status(200).json({ message: "2FA enabled successfully" });
+    } else {
+        res.status(400).json({ error: "Invalid 2FA token" });
+    }
+});
+
+// 5. Secure Logout
+app.post('/api/auth/logout', (req, res) => {
+    req.session.destroy(err => {
+        if (err) return res.status(500).json({ error: "Could not log out" });
+        res.clearCookie('__Host-SessionId');
+        res.status(200).json({ message: "Logged out successfully" });
+    });
+});
+
+// 6. Protected Route Example
+app.get('/api/dashboard', isAuthenticated, (req, res) => {
+    res.status(200).json({ data: "Welcome to your secure dashboard!" });
+});
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`Secure server running on port ${PORT}`));
